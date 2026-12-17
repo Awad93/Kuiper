@@ -25,25 +25,27 @@ def get_redis_info(broker_url):
     Redis_details['redis_version'] = redis_info['redis_version']
 
     
-    redis_list_len = None
-    for key in redisClient.keys():
+    # get the tasks from all queues (the queue of machines tasks and the queue of files tasks)
+    for list_name in redisClient.keys():
         try:
-            redis_list_len  = redisClient.llen(key)
-            list_name = key
+            redis_list_len  = redisClient.llen(list_name)
         except:
-            pass 
+            continue # not a queue
         
-    if redis_list_len is not None:
-        for indx in range(0 , redis_list_len):
-            Redis_task_details = json.loads(redisClient.lindex(list_name , indx) )
+        # get the details of the first tasks on the queue
+        for task in redisClient.lrange(list_name , 0 , 999):
+            try:
+                Redis_task_details = json.loads(task)
 
-            if 'task' not in Redis_task_details['headers']:
+                if 'task' not in Redis_task_details['headers']:
+                    continue
+                redis_tasks.append( {
+                    'task_name'         : Redis_task_details['headers']['task'] , 
+                    'task_id'           : Redis_task_details['headers']['id'] , 
+                    'task_arguments'    : make_tuple(Redis_task_details['headers']['argsrepr'] )
+                } )
+            except Exception as e:
                 continue
-            redis_tasks.append( {
-                'task_name'         : Redis_task_details['headers']['task'] , 
-                'task_id'           : Redis_task_details['headers']['id'] , 
-                'task_arguments'    : make_tuple(Redis_task_details['headers']['argsrepr'] )
-            } )
 
     Redis_details['tasks'] = redis_tasks
     Redis_details['service_status'] = 'active'

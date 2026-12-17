@@ -123,40 +123,24 @@ if [ "$1" == "-install" ]; then
             echoerror "Could not enable redis service (Error Code: $ERROR)."
         fi
 
-    # *********** Installing Elasticsearch ***************
-    echo "Installing Elasicsearch prerequisite.."
-
-    echo "Installing JDK"
-
-    apt-get install -y openjdk-11-jre >> $LOGFILE_INSTALL 2>&1
-
-    echo "JAVA_HOME=/usr" >> /etc/environment 2>&1
-    source /etc/environment 2>&1
-
+    # *********** Installing ClickHouse ***************
+    echo "Installing ClickHouse prerequisite.."
+    apt-get install -y apt-transport-https ca-certificates curl gnupg >> $LOGFILE_INSTALL 2>&1
     ERROR=$?
         if [ $ERROR -ne 0 ]; then
-            echoerror "Could not install JDK (Error Code: $ERROR)."
-            echo $ERROR
+            echoerror "Could not install ClickHouse prerequisite (Error Code: $ERROR)."
         fi
 
-    wget -qO - https://artifacts.elastic.co/GPG-KEY-elasticsearch | sudo apt-key add - >> $LOGFILE_INSTALL 2>&1
+    curl -fsSL 'https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key' | gpg --dearmor --yes -o /usr/share/keyrings/clickhouse-keyring.gpg >> $LOGFILE_INSTALL 2>&1
     ERROR=$?
         if [ $ERROR -ne 0 ]; then
             echoerror "Could not write the public signing key to the host (Error Code: $ERROR)."
         fi
 
-
-    apt-get install apt-transport-https >> $LOGFILE_INSTALL 2>&1
+    echo "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg arch=$(dpkg --print-architecture)] https://packages.clickhouse.com/deb lts main" | sudo tee /etc/apt/sources.list.d/clickhouse.list >> $LOGFILE_INSTALL 2>&1
     ERROR=$?
         if [ $ERROR -ne 0 ]; then
-            echoerror "Could not install apt-transport-https (Error Code: $ERROR)."
-        fi
-    
-    rm /etc/apt/sources.list.d/elastic-7.x.list
-    echo "deb https://artifacts.elastic.co/packages/oss-7.x/apt stable main" | sudo tee /etc/apt/sources.list.d/elastic-7.x.list >> $LOGFILE_INSTALL 2>&1
-    ERROR=$?
-        if [ $ERROR -ne 0 ]; then
-            echoerror "Could not add elastic packages source list definitions to your source list (Error Code: $ERROR)."
+            echoerror "Could not add clickhouse packages source list definitions to your source list (Error Code: $ERROR)."
         fi
 
     echo "Installing updates.."
@@ -166,25 +150,21 @@ if [ "$1" == "-install" ]; then
             echoerror "Could not install updates (Error Code: $ERROR)."
         fi
 
-    wget https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-oss-7.8.1-amd64.deb
-    dpkg -i ./elasticsearch-oss-7.8.1-amd64.deb
-    rm ./elasticsearch-oss-7.8.1-amd64.deb*
-    echo "Installing Elasticsearch.."
-    #apt-get install elasticsearch >> $LOGFILE_INSTALL 2>&1
+    echo "Installing ClickHouse.."
+    # the user, password, and port should match the section "ClickHouse" on configuration.yaml
+    DEBIAN_FRONTEND=noninteractive apt-get install -y clickhouse-server clickhouse-client >> $LOGFILE_INSTALL 2>&1
     ERROR=$?
         if [ $ERROR -ne 0 ]; then
-            echoerror "Could not install elasticsearch (Error Code: $ERROR)."
+            echoerror "Could not install clickhouse (Error Code: $ERROR)."
         fi
 
-
-
-    echo "Starting elasticsearch and setting elasticsearch to start automatically when the system boots.."
+    echo "Starting clickhouse and setting clickhouse to start automatically when the system boots.."
     systemctl daemon-reload >> $LOGFILE_INSTALL 2>&1
-    systemctl enable elasticsearch.service >> $LOGFILE_INSTALL 2>&1
-    systemctl start elasticsearch.service >> $LOGFILE_INSTALL 2>&1
+    systemctl enable clickhouse-server.service >> $LOGFILE_INSTALL 2>&1
+    systemctl start clickhouse-server.service >> $LOGFILE_INSTALL 2>&1
     ERROR=$?
         if [ $ERROR -ne 0 ]; then
-            echoerror "Could not start elasticsearch and set elasticsearch to start automatically when the system boots (Error Code: $ERROR)."
+            echoerror "Could not start clickhouse and set clickhouse to start automatically when the system boots (Error Code: $ERROR)."
         fi
 
 
@@ -273,32 +253,6 @@ elif [ "$1" == "-run" ]; then
     mkdir "./logs/$CURRENT_DATE"
     find ./logs/ -maxdepth 1 -type f -exec mv {} "./logs/$CURRENT_DATE" \;
 
-    echo "Set JVM configuration"
-    REQUIRE_RESTART_ES=false
-    MEMORY_SIZE="$( expr $(cat /proc/meminfo  | grep "MemTotal" | awk '{print $2}') / 2 / 1024 / 1024)"
-
-    
-    XMS_OPTIONS="$(sudo grep "^\-Xms" /etc/elasticsearch/jvm.options)"
-    XMX_OPTIONS="$(sudo grep "^\-Xmx" /etc/elasticsearch/jvm.options)"
-
-    if [ "$XMS_OPTIONS" != "-Xms${MEMORY_SIZE}g" ]; then
-        echo "Changing ${XMS_OPTIONS} to -Xms${MEMORY_SIZE}g"
-        sudo sed -ri "s/-Xms.?g/-Xms$(echo $MEMORY_SIZE)g/g" /etc/elasticsearch/jvm.options
-        REQUIRE_RESTART_ES=true
-    fi
-
-    if [ "$XMX_OPTIONS" != "-Xmx${MEMORY_SIZE}g" ]; then
-        echo "Changing ${XMX_OPTIONS} to -Xmx${MEMORY_SIZE}g"
-        sudo sed -ri "s/-Xmx.?g/-Xmx$(echo $MEMORY_SIZE)g/g" /etc/elasticsearch/jvm.options
-        REQUIRE_RESTART_ES=true
-    fi
-
-    if [ "$REQUIRE_RESTART_ES" = true ]; then
-        echo "Restarting elasticsearch service..."
-        sudo service elasticsearch restart
-    fi
-
-    
     echo "Running Celery"
     celery worker -A app.celery_app --loglevel=info --logfile=$LOGFILE_CELERY_LOG --hostname="$CELERY_WORKER_NAME" &
 

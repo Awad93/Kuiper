@@ -20,7 +20,7 @@ from redis import StrictRedis
 
 from werkzeug.utils import secure_filename
 
-from app.database.elkdb import *
+from app.database.clickhousedb import *
 from app.database.dbstuff import *
 
 
@@ -199,8 +199,12 @@ def process_details(pid):
 
 # restart service by name
 def restart_service(service_name):
-    if service_name not in ['elasticsearch' , 'redis-server']:
+    if service_name not in ['elasticsearch' , 'clickhouse-server' , 'redis-server']:
         return [False , 'invalid service name']
+
+    # the records database is clickhouse
+    if service_name == 'elasticsearch':
+        service_name = 'clickhouse-server'
 
 
     cmd = './kuiper_install.sh -restart_service ' + service_name

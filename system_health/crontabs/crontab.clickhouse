@@ -1,0 +1,2 @@
+* * * * * root bash -c "/system_health/scheduler.sh clickhouse" >> /var/log/cron_clickhouse.log 2>&1
+# empty line

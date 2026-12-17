@@ -20,7 +20,7 @@ from app import app
 import parser_management
 
 from app.database.dbstuff import *
-from app.database.elkdb import *
+from app.database.clickhousedb import *
 
 from werkzeug.utils import secure_filename
 from bson import json_util

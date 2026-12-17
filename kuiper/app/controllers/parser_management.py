@@ -21,7 +21,7 @@ from flask import request, redirect, render_template, url_for, flash
 from flask import jsonify
 
 from app.database.dbstuff import *
-from app.database.elkdb import *
+from app.database.clickhousedb import *
 
 from app import app
 
@@ -46,38 +46,37 @@ json_beautifier
 
 class Parser_Manager:
 
-    tmp_total_files = 0 # the total number of files to be parsed
-    files_parsed    = 0 # number of files already parsed
-    files_failed    = 0 # number of files failed
-    es_chunks_size  = 20000
+    es_chunks_size  = 20000 # number of records pushed to the database on each request
 
+    # details of the kjson files (records already parsed)
+    kjson_details = {
+        "name"                                  : 'kjson',
+        'parser_files_categorization_type'      : 'extension',
+        'parser_files_categorization_values'    : 'kjson'
+    }
 
-    # this initializer used by the task processor
-    # if update_state not provided:
-    # this initializer used when handling worker errors, which will be used for updating the files status
-    def __init__(self, main_case_id , machine_case_id , parsers_list , task_id , update_state=None):
-        
+    # task_id: the id of the celery task, stored on the status of the file to be able to
+    #          change the status of the file if the task failed unexpectedly
+    def __init__(self, main_case_id , machine_case_id , parsers_list , task_id):
+
         self.case_id        = main_case_id
         self.machine_id     = machine_case_id
         self.parsers_list   = parsers_list
-        self.update_state   = update_state
         self.task_id        = task_id
 
-        if update_state is not None:
-            self.set_task_state("STARTED")
 
-    
 
 
 
     # this function will trace all files and collect the files that needs to be parsed
+    # the status of the collected files changed to queued
+    # return list of [ <parser name> , <file path> , <task id of the file> ], or False if failed
     def specify_files_to_be_parser(self):
+        files_to_be_parsed = []
         try:
             logger.logger(level=logger.DEBUG , type="parser", message="Start parsing: case[" + self.case_id + "] - machine[" + self.machine_id + "] - Parsers["+','.join(self.parsers_list)+"]")
-            
-            self.parser_files_mapping = {}
 
-            # ==== get files to be parsed for each parser 
+            # ==== get files to be parsed for each parser
             for parser_name in self.parsers_list:
 
                 # === get parser details
@@ -88,250 +87,206 @@ class Parser_Manager:
                 elif db_parser_details[0] == True and db_parser_details[1] is None:
                     logger.logger(level=logger.ERROR , type="parser", message="Failed getting parser information ["+parser_name+"]" , reason='Parser not exists')
                     continue
-                
+
                 # === get files will be parsed for the parser
-                files_list_to_be_parsed = self.get_files_not_parsed(db_parser_details[1]) 
-
-                # if failed getting the files to be parsed then stop the parsing
-                if files_list_to_be_parsed == False:
+                if self.get_files_not_parsed(db_parser_details[1] , files_to_be_parsed) == False:
                     raise Exception("Failed collecting the list of files to be parsed")
-
-                self.parser_files_mapping[parser_name] = {
-                    'db_parser_details'        : db_parser_details[1] , 
-                    'files_list_to_be_parsed'  : files_list_to_be_parsed    
-                }
-                self.tmp_total_files += len(files_list_to_be_parsed)
 
 
             # ==== Get Kjson files
-            kjson_details = {
-                "name"                                  : 'kjson',
-                'parser_files_categorization_type'      : 'extension',
-                'parser_files_categorization_values'    : 'kjson'
-            }
-            files_list_to_be_parsed = self.get_files_not_parsed(kjson_details) 
-
-            # if failed getting the files to be parsed then stop the parsing
-            if files_list_to_be_parsed == False:
+            if self.get_files_not_parsed(self.kjson_details , files_to_be_parsed) == False:
                 raise Exception("Failed collecting the list of files to be parsed")
 
-            self.parser_files_mapping[kjson_details['name']] = {
-                'db_parser_details'        : kjson_details , 
-                'files_list_to_be_parsed'  : files_list_to_be_parsed    
-            }
-            self.tmp_total_files += len(files_list_to_be_parsed)
-
-
-            
-            # === set the status of the task
-            self.set_task_state("STARTED")
-            logger.logger(level=logger.DEBUG , type="parser", message="Files to be parsed ["+str(self.tmp_total_files)+"]")
-            return True
+            logger.logger(level=logger.DEBUG , type="parser", message="Files to be parsed ["+str(len(files_to_be_parsed))+"]")
+            return files_to_be_parsed
 
 
         except Exception as e:
             logger.logger(level=logger.ERROR , type="parser", message="Failed getting the files" , reason=str(e))
+            # the files already changed to queued will not be parsed
+            for f in files_to_be_parsed:
+                self.edit_db_file_status(f[1] , f[0] , str(datetime.now()) , "error" , message="Failed collecting the list of files to be parsed: " + str(e) , task_id=f[2])
             return False
-    
 
-    # this function will start parsing all the collected files from the specified parsers
-    def start_parsing(self):
+
+    # this function will parse the provided file using the provided parser and push the results to the database
+    # return True if the file parsed and pushed
+    def parse_file(self, parser_name , f):
+        start_time = str(datetime.now())
         try:
-            # ===== Start parsing the files
-            for parser in self.parser_files_mapping.keys():
+            if isinstance(f , unicode):
+                f = f.encode('utf-8')
 
-                
-                parser_details      = self.parser_files_mapping[parser]['db_parser_details']
-                parser_name         = self.parser_files_mapping[parser]['db_parser_details']['name']
-                files_to_be_parsed  = self.parser_files_mapping[parser]['files_list_to_be_parsed']
+            # if the task of the file delivered again after it is done, then skip it
+            db_file = db_files.get_by_file_path(self.machine_id , f )
+            if db_file[0] and db_file[1] is not None:
+                for p in db_file[1]['parsers']:
+                    if parser_name == p['parser_name'] and p['status'] == 'done' and p.get('task_id' , None) == self.task_id:
+                        logger.logger(level=logger.WARNING , type="parser", message="Parser["+parser_name+"]: File ["+f+"] already parsed by this task")
+                        return True
 
-                start_time          = str(datetime.now())
-                
-                # if any parser other than jkson, then collect the parser function information
-                if parser_name != 'kjson':
-                    parser_folder       = parser_details['parser_folder']
-                    parser_file         = parser_details['interface_function'].split('.')[0]
-                    parser_func         = parser_details['interface_function'].split('.')[1]
-                
-                    # import the parser module
-                    logger.logger(level=logger.DEBUG , type="parser", message="Parser["+parser_name+"]: Parser Mudole [app.parsers." + parser_folder + "." + parser_file + "]")
+            # if any parser other than jkson, then collect the parser function information
+            if parser_name != 'kjson':
+                db_parser_details = db_parsers.get_parser_by_name(parser_name)
+                if db_parser_details[0] == False or db_parser_details[1] is None:
+                    reason = db_parser_details[1] if db_parser_details[0] == False else 'Parser not exists'
+                    logger.logger(level=logger.ERROR , type="parser", message="Failed getting parser information ["+parser_name+"]" , reason=reason)
+                    self.edit_db_file_status(f , parser_name , start_time , "error" , message="Failed getting parser information: " + str(reason) , end_time=str(datetime.now()) )
+                    return False
 
-                    try:
-                        parser_module = importlib.import_module('app.parsers.' + parser_folder + '.' + parser_file )
-                    except Exception as e:
-                        # if failed getting the parser modules, then set all files message
-                        self.files_failed += len(files_to_be_parsed)
-                        for f in files_to_be_parsed:
-                            logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed getting parser module to parse ["+f+"]" , reason=str(e))
-                            add_file = self.edit_db_file_status(f , parser_name , start_time , "error" , message=str(e) , end_time=str(datetime.now()) )
-                            if not add_file[0]:
-                                logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to failed" , reason=add_file[1])
-                        
-                        continue
+                parser_details      = db_parser_details[1]
+                parser_folder       = parser_details['parser_folder']
+                parser_file         = parser_details['interface_function'].split('.')[0]
+                parser_func         = parser_details['interface_function'].split('.')[1]
+
+                # import the parser module
+                logger.logger(level=logger.DEBUG , type="parser", message="Parser["+parser_name+"]: Parser Mudole [app.parsers." + parser_folder + "." + parser_file + "]")
+
+                try:
+                    parser_module = importlib.import_module('app.parsers.' + parser_folder + '.' + parser_file )
+                except Exception as e:
+                    logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed getting parser module to parse ["+f+"]" , reason=str(e))
+                    add_file = self.edit_db_file_status(f , parser_name , start_time , "error" , message=str(e) , end_time=str(datetime.now()) )
+                    if not add_file[0]:
+                        logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to failed" , reason=add_file[1])
+                    return False
 
 
-                num_files_to_be_parsed  = len(files_to_be_parsed)
-                num_files_parsed        = 0
-                # loop over the files to parse them one by one 
-                while len(files_to_be_parsed):
-                    try:
-                        # randomly pick on of the files
-                        pos         = random.randint(0,len(files_to_be_parsed)-1)
-                        f           = str(files_to_be_parsed[pos]).encode('utf-8')
-                        file_size   = os.path.getsize( f )
-                        if self.wait_memory_free(file_size):
-                            logger.logger(level=logger.DEBUG , type="parser", message="Parser["+parser_name+"]: Wait to parse file ["+f+"]" , reason="Wait for avaliable memory to start parsing the file")
-                            time.sleep(5)
-                            continue
-                        
-                        del files_to_be_parsed[pos]
+            # wait if there is no enough memory to parse the file
+            file_size   = os.path.getsize( f )
+            while self.wait_memory_free(file_size):
+                logger.logger(level=logger.DEBUG , type="parser", message="Parser["+parser_name+"]: Wait to parse file ["+f+"]" , reason="Wait for avaliable memory to start parsing the file")
+                time.sleep(5)
 
-                        logger.logger(level=logger.DEBUG , type="parser", message="Parser["+parser_name+"]: Start parsing the file: " , reason=f)
-                        
-                        # === add the files as parsing for the provided parser in database
-                        start_time = str(datetime.now())
-                        add_file = self.edit_db_file_status( f , parser_name , start_time , "parsing" )
-                        if not add_file[0]:
-                            logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file ["+f+"] status" , reason=add_file[1])
-                            continue
-                        
-                        
-                        
-                        # === push the results to elasticsearch
-                        pushed          = True
-                        pushed_records  = 0
-                        failed_records  = 0
-                        message         = ''
-                        
-                        # ===== call the parser function and push the results to database
-                        if parser_name == 'kjson':
-                            # ===== collect and push the kjson file results
+            logger.logger(level=logger.DEBUG , type="parser", message="Parser["+parser_name+"]: Start parsing the file: " , reason=f)
+
+            # === add the files as parsing for the provided parser in database
+            start_time = str(datetime.now())
+            add_file = self.edit_db_file_status( f , parser_name , start_time , "parsing" )
+            if not add_file[0]:
+                logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file ["+f+"] status" , reason=add_file[1])
+                return False
+
+
+
+            # === push the results to the database
+            pushed          = True
+            pushed_records  = 0
+            failed_records  = 0
+            message         = ''
+
+            # ===== call the parser function and push the results to database
+            if parser_name == 'kjson':
+                # ===== collect and push the kjson file results
+                kjson_records = []
+                with open(f , 'r') as kjson_handle:
+                    for rec in kjson_handle:
+                        json_res = json.loads(rec)
+                        kjson_records.append(json_res)
+
+                        # if the collect lines match the chunk size, then push the data to the database
+                        if len(kjson_records) == self.es_chunks_size:
+                            pushing_results = self.fix_and_push_parsed_data(kjson_records , parser_name , f , start_time)
+                            pushed          = pushing_results[0]
+                            pushed_records  += pushing_results[1]
+                            failed_records  += pushing_results[2]
+                            message         = pushing_results[3]
+
+                            if pushed == False:
+                                break
+
                             kjson_records = []
-                            with open(f , 'r') as kjson_handle:
-                                for rec in kjson_handle:
-                                    json_res = json.loads(rec)
-                                    kjson_records.append(json_res) 
-
-                                    # if the collect lines match the chunk size, then push the data to elasticsearch
-                                    if len(kjson_records) == self.es_chunks_size:
-                                        pushing_results = self.fix_and_push_parsed_data(kjson_records , parser_name , f , start_time)
-                                        pushed          = pushing_results[0]
-                                        pushed_records  += pushing_results[1]
-                                        failed_records  += pushing_results[2]
-                                        message         = pushing_results[3]
-
-                                        if pushed == False:
-                                            break
-                                        
-                                        kjson_records = []
-                                
-
-                                # if there are data not pushed yet, then push it to elasticsearch
-                                if len(kjson_records):
-                                    pushing_results = self.fix_and_push_parsed_data(kjson_records , parser_name , f , start_time)
-                                    pushed          = pushing_results[0]
-                                    pushed_records  += pushing_results[1]
-                                    failed_records  += pushing_results[2]
-                                    message         = pushing_results[3]
-
-                                    if pushed == False:
-                                        break
-
-                                    kjson_records = []
 
 
+                    # if there are data not pushed yet, then push it to the database
+                    if pushed and len(kjson_records):
+                        pushing_results = self.fix_and_push_parsed_data(kjson_records , parser_name , f , start_time)
+                        pushed          = pushing_results[0]
+                        pushed_records  += pushing_results[1]
+                        failed_records  += pushing_results[2]
+                        message         = pushing_results[3]
+
+                        kjson_records = []
+
+
+            else:
+                # if used parser, not kjson results
+
+                # === call parser to parse the file
+                json_res = getattr(parser_module , parser_func)( file=f , parser = parser_name )
+
+
+                if isinstance(json_res , tuple) and json_res[0] is None: # if parser failed
+
+                    logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed parsing file ["+f+"]" , reason=json_res[1])
+
+
+                    add_file = self.edit_db_file_status(f , parser_name , start_time , "error" , message=json_res[1] )
+                    if not add_file[0]:
+                        logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to failed" , reason=add_file[1])
+
+                    return False
+
+                if isinstance(json_res , file):
+                    json_res_path = os.path.realpath(json_res.name)
+                    while True:
+                        res = getattr(parser_module , parser_func + "_pull")( json_res , self.es_chunks_size )
+
+                        # if exception found in the function
+                        if isinstance(res , tuple) and res[0] == False :
+                            pushed  = False
+                            message = res[1]
+                            break
+
+                        # if there is a results to push
+                        if len(res):
+                            pushing_results =  self.fix_and_push_parsed_data(res , parser_name , f , start_time)
+                            pushed          =  pushing_results[0]
+                            pushed_records  += pushing_results[1]
+                            failed_records  += pushing_results[2]
+                            message         =  pushing_results[3]
+                            if pushed == False:
+                                break
                         else:
-                            # if used parser, not kjson results
-
-                            # === call parser to parse the file
-                            json_res = getattr(parser_module , parser_func)( file=f , parser = parser_name )
-                            
-
-                            if isinstance(json_res , tuple) and json_res[0] is None: # if parser failed, continue to next file
-
-                                logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed parsing file ["+f+"]" , reason=json_res[1])
+                            # if there is no more results to push
+                            break
 
 
-                                add_file = self.edit_db_file_status(f , parser_name , start_time , "error" , message=json_res[1] )
-                                if not add_file[0]:
-                                    logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to failed" , reason=add_file[1])
-                                
-                                continue
-                            
-                            if isinstance(json_res , file):
-                                json_res_path = os.path.realpath(json_res.name)
-                                while True:
-                                    res = getattr(parser_module , parser_func + "_pull")( json_res , self.es_chunks_size )
-                                    
-                                    # if exception found in the function
-                                    if isinstance(res , tuple) and res[0] == False :
-                                        pushed  = False 
-                                        message = res[1]
-                                        break 
-                                    
-                                    # if there is a results to push
-                                    if len(res):
-                                        pushing_results =  self.fix_and_push_parsed_data(res , parser_name , f , start_time)
-                                        pushed          =  pushing_results[0]
-                                        pushed_records  += pushing_results[1]
-                                        failed_records  += pushing_results[2]
-                                        message         =  pushing_results[3]
-                                        if pushed == False:
-                                            break
-                                    else:
-                                        # if there is no more results to push
-                                        break
+                    # get the real path of the temp file and delete it
+                    json_res.close()
+                    os.remove(json_res_path)
+
+                else:
+                    pushing_results = self.fix_and_push_parsed_data(json_res , parser_name , f , start_time)
+                    pushed          = pushing_results[0]
+                    pushed_records  = pushing_results[1]
+                    failed_records  = pushing_results[2]
+                    message         = pushing_results[3]
 
 
-                                # get the real path of the temp file and delete it
-                                json_res.close()
-                                os.remove(json_res_path)
 
-                            else:
-                                pushing_results = self.fix_and_push_parsed_data(json_res , parser_name , f , start_time)
-                                pushed          = pushing_results[0]
-                                pushed_records  = pushing_results[1]
-                                failed_records  = pushing_results[2]
-                                message         = pushing_results[3]
-                                
-                        
+            logger.logger(level=logger.INFO , type="parser", message="Parser["+parser_name+"]: Total pushed records ["+str(pushed_records)+"] and failed ["+str(failed_records)+"]" , reason=f)
 
-                        logger.logger(level=logger.INFO , type="parser", message="Parser["+parser_name+"]: Total pushed records ["+str(pushed_records)+"] and failed ["+str(failed_records)+"]")
+            # === add the file as parsed for the provided parser in database
+            if pushed:
+                add_file = self.edit_db_file_status(f , parser_name , start_time , "done" , message="Pushed ["+str(pushed_records)+"] / Failed ["+str(failed_records)+"]" , end_time=str(datetime.now()) )
+                if not add_file[0]:
+                    logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to parsed" , reason=add_file[1])
+                    return False
+                return True
+            else:
+                logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed pushing ["+f+"]" , reason=message)
+                add_file = self.edit_db_file_status(f , parser_name , start_time , "error" , message=str(message) + " - pushed rec. " + str(pushed_records) , end_time=str(datetime.now()) )
+                if not add_file[0]:
+                    logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to failed" , reason=add_file[1])
+                return False
 
-                        # === add the file as parsed for the provided parser in database
-                        if pushed:
-                            add_file = self.edit_db_file_status(f , parser_name , start_time , "done" , message="Pushed ["+str(pushed_records)+"] / Failed ["+str(failed_records)+"]" , end_time=str(datetime.now()) )
-                            if not add_file[0]:
-                                logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to parsed" , reason=add_file[1])
-                                continue
-
-                            self.files_parsed += 1 # this counter for total files parsed from all parsers
-                            num_files_parsed  += 1 # this counter for current parser files done 
-                            self.update_state("PROCESSING" , self.files_parsed)
-                        else:
-                            logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed pushing ["+f+"]" , reason=message)
-                            add_file = self.edit_db_file_status(f , parser_name , start_time , "error" , message=message + " - pushed rec. " + str(pushed_records) , end_time=str(datetime.now()) )
-                            if not add_file[0]:
-                                logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to failed" , reason=add_file[1])
-                            
-                    except Exception as e:
-                        add_file = self.edit_db_file_status(f , parser_name , start_time, "error" , message="Failed: " + str(e) , end_time=str(datetime.now()) )
-                        if add_file[0] == False:
-                            logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+f+"] to parsed" , reason=add_file[1])
-                            continue
-                        exc_type, exc_obj, exc_tb = sys.exc_info()
-                        
-                        logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: failed parsing file ["+f+"]" , reason=str(e) + " - Line" + str(exc_tb.tb_lineno))
-
-                self.files_failed += num_files_to_be_parsed - num_files_parsed
-                logger.logger(level=logger.INFO , type="parser", message="Parser["+parser_name+"]: Done parsing ["+str(num_files_to_be_parsed)+"], ["+str(num_files_to_be_parsed - num_files_parsed)+"] failed")
-
-            logger.logger(level=logger.INFO , type="parser", message="Done processing all files" , reason="Files: [" + str(self.files_parsed) + "] Parsed, [" + str(self.files_failed) + "] Failed")
-            return True
         except Exception as e:
             exc_type, exc_obj, exc_tb = sys.exc_info()
-
-            logger.logger(level=logger.ERROR , type="parser", message="Failed to parse the files" , reason="Line No. " + str(exc_tb.tb_lineno) + " - " + str(e))
+            logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: failed parsing file ["+str(f)+"]" , reason=str(e) + " - Line" + str(exc_tb.tb_lineno))
+            add_file = self.edit_db_file_status(f , parser_name , start_time, "error" , message="Failed: " + str(e) , end_time=str(datetime.now()) )
+            if add_file[0] == False:
+                logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: Failed editing file status ["+str(f)+"] to failed" , reason=add_file[1])
             return False
 
 
@@ -381,7 +336,7 @@ class Parser_Manager:
                 for i in range( 0 , len(json_res) , self.es_chunks_size):
                     
                     
-                    logger.logger(level=logger.DEBUG , type="parser", message="Parser["+parser_name+"]: Pushing result of file ["+file_path+"] to elasticsearch")
+                    logger.logger(level=logger.DEBUG , type="parser", message="Parser["+parser_name+"]: Pushing result of file ["+file_path+"] to the database")
                     
                     p = db_es.bulk_queue_push(json_res[ i : (i+self.es_chunks_size) ] ,self.case_id , chunk_size=self.es_chunks_size)
 
@@ -455,7 +410,8 @@ class Parser_Manager:
 
     # ================================ get not parsed filse
     # this will get all files need to be parsed by the parser (files not parsed and not parsing currently)
-    def get_files_not_parsed(self, parser_details):
+    # the files will be added to files_to_be_parsed list as [ <parser name> , <file path> , <task id of the file> ]
+    def get_files_not_parsed(self, parser_details , files_to_be_parsed):
         try:
             parser_name = parser_details['name']
 
@@ -472,7 +428,7 @@ class Parser_Manager:
                     files.append(os.path.join(r, file))
             
 
-            files_to_be_parsed = [] # list of files that needs to be parsed
+            total_files = 0
             # identify the files for the specified parser_name
             for f in files:
                 if self.verifiy_file_for_parser(f, parser_details):
@@ -495,16 +451,19 @@ class Parser_Manager:
                         continue
                     
                     # === add the files as parsing for the provided parser in database
-                    start_time = str(datetime.now())
-                    add_file = self.edit_db_file_status(f , parser_name , start_time , "queued" )
+                    # each file parsed by its own task
+                    start_time      = str(datetime.now())
+                    file_task_id    = str(uuid.uuid4())
+                    add_file = self.edit_db_file_status(f , parser_name , start_time , "queued" , task_id=file_task_id )
                     if add_file[0] == False:
                         logger.logger(level=logger.ERROR , type="parser", message="Parser["+parser_name+"]: File ["+f+"] failed chaning status to queued" , reason=add_file[1])
                         continue
-                    
-                    files_to_be_parsed.append(f)
-            
-            logger.logger(level=logger.INFO , type="parser", message="Parser["+parser_name+"]: Total ["+str(len(files_to_be_parsed))+"] file to be parsed")
-            return files_to_be_parsed
+
+                    files_to_be_parsed.append([parser_name , f , file_task_id])
+                    total_files += 1
+
+            logger.logger(level=logger.INFO , type="parser", message="Parser["+parser_name+"]: Total ["+str(total_files)+"] file to be parsed")
+            return True
 
         except Exception as e:
             logger.logger(level=logger.ERROR , type="parser", message="Failed processing the parsers" , reason=str(e))
@@ -616,7 +575,7 @@ class Parser_Manager:
 
     # ================================ change file status
     # change file status (pending, parsing, done, error)
-    def edit_db_file_status(self, file , parser_name , start_time , status , message ="", end_time=""):
+    def edit_db_file_status(self, file , parser_name , start_time , status , message ="", end_time="" , task_id=None):
         file_details = {
             "file_path" : file,
             "parsers"   : {
@@ -624,7 +583,7 @@ class Parser_Manager:
                 "start_time"    : start_time , 
                 "status"        : status , 
                 "message"       : message,
-                'task_id'       : self.task_id
+                'task_id'       : task_id if task_id is not None else self.task_id
                 },
             "file_size" : os.path.getsize( file )
             }
@@ -679,18 +638,6 @@ class Parser_Manager:
             
 
 
-
-
-    # ================================ Celery task state
-    # set celery task state
-    def set_task_state(self, status, total_parsed_files=0):
-        self.update_state(status=status , meta={
-            'case'          : self.case_id,
-            'machine'       : self.machine_id,
-            'parsers'       : ','.join(self.parsers_list),
-            'files_done'    : total_parsed_files,
-            'total_files'   : self.tmp_total_files
-        })
 
 
     # ================================ convert fields values to string
@@ -754,38 +701,45 @@ class Parser_Manager:
 #               Celery Functions
 # =================================================
 
-# run parsers  
+# run parsers
+# this task collect the files to be parsed for the machine, then for each file start a task to parse it,
+# so the files parsed in parallel by all the workers
 @celery_app.task(name=app.config['celery_task_name'] , bind=True)
 def run_parsers(self, main_case_id,machine_case_id,parsers_list):
-    
-    parser_manager = Parser_Manager(main_case_id , machine_case_id , parsers_list , self.request.id , self.update_state )
-    
-    try:
 
-        if parser_manager.specify_files_to_be_parser():
-            if parser_manager.start_parsing():
-                parser_manager.update_state("SUCCESS" , parser_manager.files_parsed)
-                logger.logger(level=logger.INFO , type="parser", message="Done processing the task case[" + main_case_id + "] - machine[" + machine_case_id + "] - Parsers["+','.join(parsers_list)+"]")
-            else:
-                parser_manager.update_state("FAILURE" , parser_manager.files_parsed)
-        else:
-            parser_manager.update_state("FAILURE" )
-        
+    parser_manager = Parser_Manager(main_case_id , machine_case_id , parsers_list , self.request.id )
 
-    except Exception as e:
-        exc_type, exc_obj, exc_tb = sys.exc_info()
-        
-        parser_manager.update_state(status='FAILURE')
-        logger.logger(level=logger.ERROR , type="parser", message="Failed starting the task to process ["+main_case_id+">"+machine_case_id+"] the artifacts" , reason="Line No. " + str(exc_tb.tb_lineno) + " - " + str(e))
+    files = parser_manager.specify_files_to_be_parser()
+    if files == False:
+        logger.logger(level=logger.ERROR , type="parser", message="Failed starting the task to process ["+main_case_id+">"+machine_case_id+"] the artifacts")
+        return
 
-# this will handle error hapen in the task parser 
+    for f in files:
+        try:
+            parse_file.apply_async((main_case_id , machine_case_id , f[0] , f[1]) , task_id=f[2] , link_error=task_error_handler.s())
+        except Exception as e:
+            logger.logger(level=logger.ERROR , type="parser", message="Parser["+f[0]+"]: Failed starting the task to parse the file ["+f[1]+"]" , reason=str(e))
+            parser_manager.edit_db_file_status(f[1] , f[0] , str(datetime.now()) , "error" , message="Failed starting the task: " + str(e) , task_id=f[2])
+
+    logger.logger(level=logger.INFO , type="parser", message="Queued ["+str(len(files))+"] files to be parsed, case[" + main_case_id + "] - machine[" + machine_case_id + "] - Parsers["+','.join(parsers_list)+"]")
+
+
+# parse one file by one parser and push the results to the database
+@celery_app.task(name=app.config['celery_task_name'] + '.file' , bind=True)
+def parse_file(self, main_case_id , machine_case_id , parser_name , file_path):
+    parser_manager = Parser_Manager(main_case_id , machine_case_id , [parser_name] , self.request.id )
+    parser_manager.parse_file(parser_name , file_path)
+
+
+# this will handle error hapen in the task parser
 @celery_app.task()
 def task_error_handler(request, exc , res):
-    
+
     task_args   =  request.args
-    task_id     = request.id 
-    logger.logger(level=logger.ERROR , type="parser", message="[Worker] Failed processing task ["+task_id+"] with arg["+task_args[0] +"," + task_args[1] + "," + str(task_args[2])+"] unexpectly" , reason=str(exc))
-    parser_manager = Parser_Manager(task_args[0] , task_args[1] , task_args[2]  ,task_id)
+    task_id     = request.id
+    parsers     = task_args[2] if isinstance(task_args[2] , list) else [task_args[2]]
+    logger.logger(level=logger.ERROR , type="parser", message="[Worker] Failed processing task ["+task_id+"] with arg["+task_args[0] +"," + task_args[1] + "," + str(task_args[2:])+"] unexpectly" , reason=str(exc))
+    parser_manager = Parser_Manager(task_args[0] , task_args[1] , parsers  ,task_id)
     update_files = parser_manager.update_db_files_status('error' , str(exc) )
     if update_files[0]:
         logger.logger(level=logger.INFO , type="parser", message="[Worker] All status of files for task ["+task_id+"] changed to 'error'")

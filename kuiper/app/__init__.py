@@ -10,6 +10,7 @@ from flask import request, redirect, url_for
 import urllib, json
 from celery import Celery
 from celery.bin import worker
+from kombu import Queue
 from jinja2 import TemplateNotFound
  
 #from flask.ext.celery import Celery
@@ -44,9 +45,30 @@ app.config['CELERY_TASK_ACKS_LATE']     = os.getenv('CELERY_TASK_ACKS_LATE', y['
 app.config['CELERY_IGNORE_RESULT']      = False
 app.config['celery_task_name']          = os.getenv('celery_task_name', y['CELERY']['celery_task_name']) 
 
+app.config['CELERY_MAX_TASKS_PER_CHILD']    = int(os.getenv('CELERY_MAX_TASKS_PER_CHILD', y['CELERY'].get('CELERY_MAX_TASKS_PER_CHILD' , 50)))
+app.config['CELERY_MAX_MEMORY_PER_CHILD']   = int(os.getenv('CELERY_MAX_MEMORY_PER_CHILD', y['CELERY'].get('CELERY_MAX_MEMORY_PER_CHILD' , 0)))
+app.config['CELERY_VISIBILITY_TIMEOUT']     = int(os.getenv('CELERY_VISIBILITY_TIMEOUT', y['CELERY'].get('CELERY_VISIBILITY_TIMEOUT' , 86400)))
+
 celery_app = Celery(app , backend =app.config['CELERY_RESULT_BACKEND'] , broker  =app.config['CELERY_BROKER_URL'])
 
-celery_app.conf.worker_max_tasks_per_child=1 # terminate celery worker when done and re-initilize other one to free memory
+# each file parsed by its own task (see parser_management), so the files of the machine parsed in parallel by all workers
+celery_app.conf.task_acks_late              = app.config['CELERY_TASK_ACKS_LATE']       # the task removed from the queue when it is done, not when it is started
+celery_app.conf.worker_prefetch_multiplier  = 1                                          # the worker reserve only the task it is processing, the rest stay in the queue for the free workers
+celery_app.conf.worker_max_tasks_per_child  = app.config['CELERY_MAX_TASKS_PER_CHILD']   # terminate celery worker after number of tasks and re-initilize other one to free memory
+celery_app.conf.broker_transport_options    = {'visibility_timeout' : app.config['CELERY_VISIBILITY_TIMEOUT']} # (seconds) not finished task will be delivered again after this time, it should be more than the longest time needed to parse a file
+# the machines tasks (collect the files to be parsed) has its own queue, so it does not wait for the files tasks of other machines
+celery_app.conf.task_default_queue          = 'celery'
+celery_app.conf.task_queues                 = ( Queue('celery') , Queue('celery_machines') )
+celery_app.conf.task_routes                 = { app.config['celery_task_name'] : {'queue' : 'celery_machines'} }
+if app.config['CELERY_MAX_MEMORY_PER_CHILD'] > 0:
+    celery_app.conf.worker_max_memory_per_child = app.config['CELERY_MAX_MEMORY_PER_CHILD'] # (KB) terminate celery worker if it used more than this memory after it is done from the task
+
+
+# ======================== ClickHouse configuration
+# the connection handled by app/database/clickhousedb.py
+app.config['CLICKHOUSE_IP']             = os.getenv('CLICKHOUSE_IP', y['ClickHouse']['IP'])
+app.config['CLICKHOUSE_PORT']           = os.getenv('CLICKHOUSE_PORT', y['ClickHouse']['PORT'])
+app.config['CLICKHOUSE_DB']             = os.getenv('CLICKHOUSE_DB', y['ClickHouse']['DB_NAME'])
 
 
 # ======================== Mongodb configuration

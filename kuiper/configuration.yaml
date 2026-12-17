@@ -50,13 +50,20 @@ CELERY:
   CELERY_BROKER_URL:      redis://localhost:6379
   CELERY_RESULT_BACKEND:  redis://localhost:6379
   #CELERY_WORKER_NAME:     worker@kuiper
-  CELERY_TASK_ACKS_LATE:  True,
+  CELERY_TASK_ACKS_LATE:  'True'
   celery_task_name:       'task.parser.kuiper'
+  CELERY_MAX_TASKS_PER_CHILD:   50      # restart the worker process after this number of tasks (each file parsed by one task) to free the memory
+  CELERY_MAX_MEMORY_PER_CHILD:  0       # (KB) restart the worker process if it used more than this memory, 0 means no limit
+  CELERY_VISIBILITY_TIMEOUT:    86400   # (seconds) not finished task delivered again after this time, should be more than the longest time needed to parse a file
 
-# ============ Elasticsearch
-ElasticSearch:
-  IP    : 0.0.0.0
-  PORT  : 9200
+# ============ ClickHouse
+# database of the parsed artifacts records
+ClickHouse:
+  IP        : 127.0.0.1
+  PORT      : 8123        # HTTP interface port
+  USER      : kuiper
+  PASSWORD  : CLICKHOUSE_PASSWORD
+  DB_NAME   : kuiper
 
 
 # ============ MongoDB

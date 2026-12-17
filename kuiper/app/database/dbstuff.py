@@ -11,6 +11,8 @@ import sys
 import json
 import ast
 import shutil
+import time
+import random
 
 from app import *
 
@@ -695,7 +697,10 @@ class DB_Files:
                 machine_files = m 
             # if machine not exists, add it
             if machine_files is None:
-                self.collection.insert({"_id" : machine_id , "files" : []})
+                try:
+                    self.collection.insert({"_id" : machine_id , "files" : []})
+                except DuplicateKeyError:
+                    pass # added by another process at the same time
                 for m in self.collection.find({'_id': machine_id}):
                     machine_files = m
                 
@@ -703,30 +708,55 @@ class DB_Files:
         except Exception as e:
             return [False, str(e)]
 
+    # ===================================== Update machine files
+    # the files of the machine are stored on one record, and many workers update it at the same time,
+    # this function read the record, call the function modify(machine_files) to change it, 
+    # then write it only if it has not been changed by another process (based on the revision number "rev"), 
+    # if it is changed then read it and try again
+    # modify: function receive the machine files record, return False if there is nothing to be updated
+    def update_machine_files(self, machine_id , modify , tries=500):
+        for t in range(tries):
+            machine_files = self.add_machine_in_files(machine_id) # if machine not in DB add it
+            if machine_files[0] == False:
+                return machine_files
+            machine_files = machine_files[1]
+
+            if modify(machine_files) == False:
+                return [True , "Nothing to update"]
+
+            query = {'_id' : machine_id , 'rev' : machine_files['rev'] if 'rev' in machine_files else {'$exists' : False} }
+            machine_files['rev'] = machine_files.get('rev' , 0) + 1
+            del machine_files['_id']
+
+            up = self.collection.update(query , {'$set': machine_files} , upsert=False)
+            if up and up.get('n' , 0) == 1:
+                return [True , "Updated"]
+
+            # the record changed by another process, try again
+            time.sleep(random.uniform(0.005 , 0.05))
+
+        return [False , "Failed to update the record, it is being updated by other processes"]
+
     # ===================================== Disable/Enable file processing
     # this function will disable a file from being parsed by specific parser
     def disable_enable_file(self, machine_id , file_path, parser , disable):
         try:
-            machine = self.get_by_machine(machine_id)
-            # if file not exists
-            if machine[0] == False:
-                return [False , machine[1]]
-            
-            files = machine[1]['files']
             # add field disable as True on the files json
-            for f in range(len(files)):
-                if files[f]['file_path'] == file_path:
-                    for p in range(len(files[f]['parsers'])):
-                        if files[f]['parsers'][p]['parser_name'] == parser:
-                            files[f]['parsers'][p]['disable'] = str(disable)
+            def modify(machine_files):
+                files = machine_files['files']
+                for f in range(len(files)):
+                    if files[f]['file_path'] == file_path:
+                        for p in range(len(files[f]['parsers'])):
+                            if files[f]['parsers'][p]['parser_name'] == parser:
+                                files[f]['parsers'][p]['disable'] = str(disable)
+
+            up = self.update_machine_files(machine_id , modify)
             
-            up = self.collection.update({'_id':machine_id}, {'$set': {'files' : files}})
-            
-            if up:
+            if up[0]:
                 s = "disabled" if disable else "enabled"
                 return [True , "File ["+file_path+"] "+s+" on parser ["+parser+"]" ]
             else:
-                return [False , "Failed to update the record"]
+                return [False , "Failed to update the record: " + up[1]]
 
         except Exception as e:
             return [False , "Failed to update the record: " + str(e)]
@@ -735,50 +765,43 @@ class DB_Files:
     # add files to the database
     def add_file(self, machine_id , file_details):
         try:
-            machine_files = self.add_machine_in_files(machine_id)
-            if machine_files[0] == False:
-                return machine_files
-
-            machine_files = machine_files[1]
+            parser_details = file_details['parsers']
 
             # === merge the file_details with the files from the database
-            # check if the file in DB, if yes get its information
-            file_in_db = False
+            def modify(machine_files):
+                # check if the file in DB, if yes get its information
+                file_in_db = False
 
-            for i in range(0 , len(machine_files['files']) ):
-                
-                if machine_files['files'][i]['file_path'] == file_details['file_path']:
-                    file_in_db = True # if file in database
-                    parser_in_file = False
-                    # check if parser already exists, edit the parser details
-                    for p in range( 0 , len(machine_files['files'][i]['parsers'])):
-                        if machine_files['files'][i]['parsers'][p]['parser_name'] == file_details['parsers']['parser_name']:
-                            machine_files['files'][i]['parsers'][p] = file_details['parsers']
-                            parser_in_file = True
-                            break
-
-                    # if parser not exists for the file, add the parser
-                    if parser_in_file == False:
-                        machine_files['files'][i]['parsers'].append( file_details['parsers'] )
+                for i in range(0 , len(machine_files['files']) ):
                     
-                    break
-            if file_in_db == False:
-                # if file not in DB, the parser should be in list, since there is no parsers before
-                file_details['parsers'] = [file_details['parsers']]
-                machine_files['files'].append(file_details)
-            
-            # delete record id
-            del machine_files['_id']
+                    if machine_files['files'][i]['file_path'] == file_details['file_path']:
+                        file_in_db = True # if file in database
+                        parser_in_file = False
+                        # check if parser already exists, edit the parser details
+                        for p in range( 0 , len(machine_files['files'][i]['parsers'])):
+                            if machine_files['files'][i]['parsers'][p]['parser_name'] == parser_details['parser_name']:
+                                machine_files['files'][i]['parsers'][p] = parser_details
+                                parser_in_file = True
+                                break
+
+                        # if parser not exists for the file, add the parser
+                        if parser_in_file == False:
+                            machine_files['files'][i]['parsers'].append( parser_details )
+                        
+                        break
+                if file_in_db == False:
+                    # if file not in DB, the parser should be in list, since there is no parsers before
+                    new_file = dict(file_details)
+                    new_file['parsers'] = [parser_details]
+                    machine_files['files'].append(new_file)
             
             # === edit the database with the new list of files
-            up = self.collection.update({'_id':machine_id}, {'$set': machine_files},upsert=False)
-            if up:
+            up = self.update_machine_files(machine_id , modify)
+            if up[0]:
                 return [True , "File added to database"]
             else:
-                return [False , "Failed to update the record"]
+                return [False , "Failed to update the record: " + up[1]]
 
-        except DuplicateKeyError:
-            return [False , "Machine already present in DB." ]
         except Exception as e:
             return [False , "Error: " + str(e)]
 
@@ -846,12 +869,7 @@ class DB_Files:
     # update files content based on the provided task id 
     def update_files_by_task_id(self , machine_id , task_id , status , message):
         try:
-            machine_files = self.add_machine_in_files(machine_id) # if machine not in DB add it
-            if machine_files[0] == False:
-                return machine_files
-
-            files = {}
-            for machine in self.collection.find({'_id' : machine_id}):
+            def modify(machine):
                 changed = False
                 for f in machine['files']:
                     for p in f['parsers']:
@@ -860,14 +878,13 @@ class DB_Files:
                             p['status']  = status
                             p['message'] = message
                             changed      = True
-                if changed:
-                    up = self.collection.update({'_id':machine_id}, {'$set': machine},upsert=False)
-                    if up:
-                        return [True , "Updated"]
-                    else:
-                        return [False , "Failed to update"]
+                return changed
 
-            return [True, 'Updated']
+            up = self.update_machine_files(machine_id , modify)
+            if up[0]:
+                return [True, 'Updated']
+            else:
+                return [False , "Failed to update: " + up[1]]
         except Exception as e:
             return [False,  str(e)]
 

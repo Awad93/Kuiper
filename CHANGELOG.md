@@ -1,5 +1,13 @@
 # **Changelog**
 This page list the Changelog for Kuiper project
+## **[Unreleased]**
+### **Changes:**
+- Replaced Elasticsearch with ClickHouse as the database of the parsed artifacts records (new `clickhouse` docker service, configured by the `CLICKHOUSE_*` variables in `.env`). The search syntax, pages, and API responses are not changed. Existing Elasticsearch data is not migrated.
+- Fuzzy (`~`), proximity, and boost (`^`) searches are not supported.
+- Parsing: each file is parsed by its own Celery task, so the files of a machine are parsed in parallel by all workers instead of one by one.
+- The files status in MongoDB is updated safely when many workers update the same machine.
+- Exporting the search results is streamed from the database.
+
 ## **[2.3.5] - 2023-11-18**
 ### **Fixes:**
 - Bug Fix: improve api results [Pull Request #113](https://github.com/DFIRKuiper/Kuiper/pull/113)

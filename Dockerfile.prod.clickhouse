@@ -1,0 +1,14 @@
+FROM clickhouse/clickhouse-server:25.8
+
+RUN apt-get update && \
+    apt-get install --no-install-recommends -y python3 python3-requests python3-psutil cron
+
+# copy system health files
+COPY ./system_health/ /system_health/
+COPY ./system_health/crontabs/crontab.clickhouse /etc/cron.d/crontab
+
+RUN chmod 0644 /etc/cron.d/crontab && \
+    crontab /etc/cron.d/crontab && \
+    touch /var/log/cron_clickhouse.log
+
+CMD cron && /entrypoint.sh

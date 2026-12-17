@@ -24,7 +24,7 @@ from app import app
 import parser_management
 
 from app.database.dbstuff import *
-from app.database.elkdb import *
+from app.database.clickhousedb import *
 
 from werkzeug.utils import secure_filename
 from bson import json_util
@@ -382,47 +382,36 @@ def upload_file(file , case_id , machine=None , base64_name=None):
 
 # export list of results as a response based on the case_id and body, 
 # if fields specified the output will be a csv file, if not specified it will be a json file
+# the records streamed from the database and sent to the client each chunk_size records
 def export_stream_es(case_id , body, chunk_size , fields = None):
-    body['size'] = chunk_size
-    body["from"] = 0  
-    scroll_id = None
-    while True:
-        # request the data from elasticsearch
-        try:
-            if scroll_id is None: 
-                res = db_es.query( case_id, body , scroll="5m") 
+    # print the csv header if there is a fields specified
+    buff    = ','.join(fields) if fields is not None else ''
+    count   = 0
+    try:
+        for rec in db_es.stream( case_id, body ):
+            if fields is not None:   
+                # if the fields specified, export csv files
+                vals = []   
+                for f in fields:
+                    v = json_get_val_by_path(rec['_source'] , f)
+                    val = v[1] if v[0] else ""
+                    vals.append( val )
+                buff += '\n' + ','.join(vals)
             else:
-                res = db_es.query_scroll( scroll_id=scroll_id, scroll="5m" ) 
- 
+                # if fields not specified, export it is a json
+                buff += json.dumps(rec['_source'])
 
-            if res[0] == False: 
-                logger.logger(level=logger.ERROR , type="case", message="Case["+case_id+"]: Failed export query artifacts from dataabase", reason=res[1])
-                yield json.dumps({'success' : False  , 'message' : res[1]} )
- 
-            buff        = ','.join(fields) if fields is not None and scroll_id is None else ''
-            scroll_id   = res[1]['_scroll_id'] 
-            results     = res[1]['hits']['hits']
-            if len(results):     
-                # print the csv header if there is a fields specified
-                for rec in results: 
-                    if fields is not None:   
-                        # if the fields specified, export csv files
-                        vals = []   
-                        for f in fields:
-                            v = json_get_val_by_path(rec['_source'] , f)
-                            val = v[1] if v[0] else ""
-                            vals.append( val )
-                        buff += '\n' + ','.join(vals)
-                    else:
-                        # if fields not specified, export it is a json
-                        buff += json.dumps(rec['_source'])
-                    
+            count += 1
+            if count % chunk_size == 0:
                 yield buff
-            else:
-                break
+                buff = ''
 
-        except Exception as e:
-            yield json.dumps({'success' : False  , 'message' : str(e)} )
+        if buff != '':
+            yield buff
+
+    except Exception as e:
+        logger.logger(level=logger.ERROR , type="case", message="Case["+case_id+"]: Failed export query artifacts from dataabase", reason=str(e))
+        yield json.dumps({'success' : False  , 'message' : str(e)} )
 
 
 # =================================================
@@ -471,8 +460,9 @@ def case_dashboard(case_id):
     }
 
     # for each rule get total count of each rule and increament the severity of it
+    requests = []
     for rule in all_rules[1]:
-        body = {
+        requests.append({
                 "query":{
                     "query_string":{
                         "query" : rule['rule'],
@@ -480,13 +470,21 @@ def case_dashboard(case_id):
                     }
                 },
                 "size":0
-        }
-        res = db_es.query( case_id, body )
-        if res[0] == False:
-            logger.logger(level=logger.ERROR , type="case", message="Case["+case_id+"]: Failed getting rules", reason=all_rules[1])
-            continue
+        })
 
-        alerts[rule['rule_severity']] += res[1]['hits']['total']['value']
+    # get the total of all rules by one request
+    res = db_es.multiqueries(case_id, requests)
+    for r in range(0 , len(requests)):
+        if res[0]:
+            rule_res = [True , res[1][r]]
+        else:
+            # if failed (such as if there is invalid rule), get the total of each rule alone
+            rule_res = db_es.query( case_id, requests[r] )
+            if rule_res[0] == False:
+                logger.logger(level=logger.ERROR , type="case", message="Case["+case_id+"]: Failed getting rule ["+str(all_rules[1][r]['rule'])+"] total", reason=rule_res[1])
+                continue
+
+        alerts[all_rules[1][r]['rule_severity']] += rule_res[1]['hits']['total']['value']
 
 
     # get machines information
@@ -1236,7 +1234,7 @@ def browse_artifacts_export(case_id):
             total_records = res[1]['hits']['total']['value']
 
             return Response( 
-                        export_stream_es(case_id=case_id, body=body , chunk_size=30 , fields=fields),
+                        export_stream_es(case_id=case_id, body=body , chunk_size=1000 , fields=fields),
                         mimetype='text/csv',
                         headers= {"total" : str(total_records)}
                     )

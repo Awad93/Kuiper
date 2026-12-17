@@ -75,7 +75,7 @@ def get_celery_info(backend , broker):
 
 
         celery_details['tasks'] = {
-            'total'         : inspect_stats['total'][task_name] if task_name in inspect_stats['total'].keys() else 0, # get the total tasks from stats
+            'total'         : sum([inspect_stats['total'][t] for t in inspect_stats['total'].keys() if t.startswith(task_name)]), # get the total tasks from stats (the machine tasks and the files tasks)
             'tasks_details' : tasks_details
         }
     else:

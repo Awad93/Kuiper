@@ -13,5 +13,5 @@ system_health/**/*.pyc
 mongodb/**
 !mongodb/empty.md
 redis/dump.rdb
-elasticsearch/**
-!elasticsearch/empty.md
+clickhouse/**
+!clickhouse/empty.md

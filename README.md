@@ -86,7 +86,7 @@ Kuiper use the following components:
 
 - **Flask:** A web framework written in Python, used as the primary web application component. 
 
-- **Elasticsearch:** A distributed, open source search and analytics engine, used as the primary database to store parser results.
+- **ClickHouse:** A fast open source column-oriented database, used as the primary database to store and search parser results.
 
 - **MongoDB:** A database that stores data in JSON-like documents that can vary in structure, offering a dynamic, flexible schema, used to store Kuiper web application configurations and information about parsed files. 
 
@@ -108,8 +108,7 @@ Kuiper use the following components:
 - **Docker-Compose**: docker-compose version 1.29.2
 
 **Notes**
-- If you want to use RAM more than 64GB to increase Elasticsearch performence, it is recommended to use multiple nodes for Elasticsearch cluster instead in different machines
-- For parsing, Celery generate workers based on CPU cores (worker per core), each core parse one machine at a time and when the machine finished, the other queued machines will start parsing, if you have large number of machines to process in the same time you have to increase the cores number
+- For parsing, Celery generate workers based on CPU cores (worker per core), each worker parse one file at a time, so the files of the machines are parsed in parallel by all cores, to parse faster increase the cores number
 - To install docker and docker-compose on Ubuntu run the following
 ```shell
 # Install Docker
@@ -135,7 +134,7 @@ Starting from version 2.2.0, Kuiper run over dockers, there are 7 docker images:
 
 - **Flask**: the main docker which host the web application (check [docker image](https://hub.docker.com/r/dfirkuiper/dfir_kuiper)).
 - **Mongodb**: stores the cases and machines metadata.
-- **Elasticsearch (es01)**: stores the parsed artifacts data.
+- **ClickHouse**: stores the parsed artifacts data, the user, password, and database name are specified in `.env` file (change the default `CLICKHOUSE_PASSWORD`).
 - **Nginx**: reverse proxy for the flask container.
 - **Celery**: artifacts parser component check [docker image](https://hub.docker.com/r/dfirkuiper/dfir_kuiper).
 - **Redis**: queue for celery workers
@@ -144,33 +143,22 @@ Starting from version 2.2.0, Kuiper run over dockers, there are 7 docker images:
 To run the docker use the following command:
 
 ```shell
-sysctl -w vm.max_map_count=262144
 git clone https://github.com/DFIRKuiper/Kuiper.git
 cd Kuiper
-docker-compose pull
+docker-compose pull --ignore-pull-failures
+docker-compose build clickhouse
 docker-compose up -d
 ```
 
+**Note**: change the default `CLICKHOUSE_PASSWORD` in `.env` file before the first run.
+
 ### Issues
 
-1 - **Note**: when you first run the dockers, Elasticsearch will fail to run and give the following error
-
-```
-ERROR: [1] bootstrap checks failed
-[1]: max virtual memory areas vm.max_map_count [65530] is too low, increase to at least [262144]
-```
-
-To solve the issue run the command
-
-```shell
-sysctl -w vm.max_map_count=262144
-```
-
-2- Note: if you faced the following issue
+1- Note: if you faced the following issue
 
 ```shell
 Creating network "kuiper_kuiper" with driver "bridge"
-Creating kuiper_es01    ... done
+Creating kuiper_clickhouse ... done
 Creating kuiper_mongodb ... done
 Creating kuiper_redis   ... done
 Creating kuiper_flask   ... error
@@ -201,7 +189,7 @@ It should show the results
      Name                   Command               State                         Ports                       
 ------------------------------------------------------------------------------------------------------------
 kuiper_celery    /bin/sh -c cron && python  ...   Up                                                        
-kuiper_es01      /bin/tini -- /usr/local/bi ...   Up      0.0.0.0:9200->9200/tcp,:::9200->9200/tcp, 9300/tcp
+kuiper_clickhouse /bin/sh -c cron && /entry ...  Up      8123/tcp, 9000/tcp, 9009/tcp
 kuiper_flask     /bin/sh -c cron && gunicor ...   Up      0.0.0.0:5000->5000/tcp,:::5000->5000/tcp          
 kuiper_mongodb   docker-entrypoint.sh /bin/ ...   Up      0.0.0.0:27017->27017/tcp,:::27017->27017/tcp      
 kuiper_nfs       /usr/bin/nfsd.sh                 Up      0.0.0.0:2049->2049/tcp,:::2049->2049/tcp          

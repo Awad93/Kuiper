@@ -3,7 +3,7 @@ version: "3.8"
 # flask         172.30.250.12       5000                kuiper_nfs
 # celery        172.30.250.16                           kuiper_nfs
 # mongodb       172.30.250.13       27017               ./mongodb/db/
-# es01          172.30.250.14       9200                ./elasticsearch
+# clickhouse    172.30.250.14                           ./clickhouse
 # nginx         172.30.250.15       443                 ./nginx/cert/
 # redis         172.30.250.11       6379                ./redis
 # nfs           172.30.250.10       2049                ./kuiper/files
@@ -39,7 +39,7 @@ services:
         depends_on:
             # - "nfs"
             - "mongodb"
-            - "es01"
+            - "clickhouse"
             - "redis"
             - "celery"
 
@@ -54,7 +54,7 @@ services:
         environment:
             REDIS_IP: redis
             MONGODB_IP: mongodb
-            ES_IP: es01
+            CLICKHOUSE_IP: clickhouse
 
         cap_add:
             - sys_admin
@@ -78,7 +78,7 @@ services:
             # - nfs
             - redis
             - mongodb
-            - es01
+            - clickhouse
 
         volumes:
             - "./kuiper:/app/"
@@ -99,7 +99,7 @@ services:
         environment:
             REDIS_IP: redis
             MONGODB_IP: mongodb
-            ES_IP: es01
+            CLICKHOUSE_IP: clickhouse
             FLASK_IP: flask
 
             
@@ -142,29 +142,29 @@ services:
             kuiper:
                 ipv4_address: 172.30.250.13
     
-    # =========================== Elasticsearch
-    es01:
+    # =========================== ClickHouse
+    # database of the parsed artifacts records, the user, password, and database name are in .env file
+    clickhouse:
 
         build: 
-            dockerfile: ./Dockerfile.prod.es01
+            dockerfile: ./Dockerfile.prod.clickhouse
             context: ./
             network: host
 
-        image: dfirkuiper/kuiper_es01:${GIT_KUIPER_ES01_VERSION}
-        container_name: kuiper_es01
+        image: dfirkuiper/kuiper_clickhouse:${GIT_KUIPER_CLICKHOUSE_VERSION}
+        container_name: kuiper_clickhouse
+        restart: always
+
         environment:
-          - node.name=es01
-          - cluster.name=es-docker-cluster
-          - discovery.seed_hosts=es01
-          - cluster.initial_master_nodes=es01
-          - "ES_JAVA_OPTS=-Xms4g -Xmx4g"
-          - FLASK_IP=flask
-          - ES_IP=es01
-        
+            FLASK_IP: flask
+
         volumes:
-          - ./elasticsearch:/usr/share/elasticsearch/data:rw
-        ports:
-          - 9200:9200
+          - ./clickhouse:/var/lib/clickhouse:rw
+
+        ulimits:
+            nofile:
+                soft: 262144
+                hard: 262144
 
         env_file:
             - ./.env
