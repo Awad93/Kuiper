@@ -8,8 +8,6 @@ import re
 from datetime import datetime
 import binascii
 import json
-import hashlib
-import sqlite3
 from contextlib import closing
 from bson import json_util
 from bson.json_util import dumps
@@ -45,39 +43,6 @@ except ImportError:
 
 class ParserLeaseLost(RuntimeError):
     pass
-
-
-class ArtifactRecordIDs(object):
-    """Keep identical events distinct across batches of the same artifact."""
-
-    def __init__(self, machine, parser, path):
-        self.namespace = json.dumps([machine, parser, path], ensure_ascii=True).encode('ascii')
-        # The occurrence table can outgrow memory on large, mostly unique logs.
-        self.occurrences = sqlite3.connect('')
-        self.occurrences.execute('PRAGMA temp_store = FILE')
-        self.occurrences.execute('PRAGMA cache_size = -1024')
-        self.occurrences.execute('CREATE TABLE events (fingerprint BLOB PRIMARY KEY, count INTEGER)')
-
-    def close(self):
-        self.occurrences.close()
-
-    def for_record(self, record):
-        fields = ('Data', 'data_source', 'data_type', 'data_path')
-        payload = {field: record[field] for field in fields if record.get(field) is not None}
-        encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True,
-                             separators=(',', ':')).encode('ascii')
-        fingerprint = hashlib.sha256(encoded).digest()
-        key = sqlite3.Binary(fingerprint)
-        row = self.occurrences.execute(
-            'SELECT count FROM events WHERE fingerprint = ?', (key,)
-        ).fetchone()
-        occurrence = row[0] if row else 0
-        self.occurrences.execute(
-            'INSERT OR REPLACE INTO events VALUES (?, ?)', (key, occurrence + 1)
-        )
-        identity = hashlib.sha256(self.namespace + b'\0' + fingerprint +
-                                  str(occurrence).encode('ascii')).hexdigest()
-        return 'kuiper-v1-' + identity
 
 
 class ParserLease(object):
@@ -351,10 +316,10 @@ class Parser_Manager:
                                 parser_module, parser_func, f, parser_name, self.es_chunks_size,
                                 self.parser_timeout, self.lease,
                             )
-                        with closing(batches), closing(ArtifactRecordIDs(self.machine_id, parser_name, f)) as record_ids:
+                        with closing(batches):
                             for batch in batches:
                                 pushed, indexed, failed, message = self.fix_and_push_parsed_data(
-                                    batch, parser_name, f, record_ids,
+                                    batch, parser_name, f,
                                 )
                                 pushed_records += indexed
                                 failed_records += failed
@@ -405,7 +370,7 @@ class Parser_Manager:
 
 
 
-    def fix_and_push_parsed_data(self, json_res, parser_name, file_path, record_ids):
+    def fix_and_push_parsed_data(self, json_res, parser_name, file_path):
         self.lease.ensure_active()
         pushed          = True
         pushed_records  = 0
@@ -452,7 +417,6 @@ class Parser_Manager:
                     batch = json_res[i:i + self.es_chunks_size]
                     ok, message, failed, succeeded = db_es.bulk_queue_push(
                         batch, self.case_id, chunk_size=self.es_chunks_size,
-                        record_ids=[record_ids.for_record(record) for record in batch],
                     )
                     pushed_records += len(succeeded)
                     failed_records += len(failed)

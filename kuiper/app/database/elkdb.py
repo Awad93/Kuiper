@@ -350,18 +350,15 @@ class ES_DB:
     #     "machine":...  (optional)
     # }
     
-    def bulk_queue_push(self, data, case_id, chunk_size=500, record_ids=None):
+    def bulk_queue_push(self, data, case_id, chunk_size=500):
         case_id = case_id.lower()
         actions = []
-        for position, record in enumerate(data):
+        for record in data:
             source = {'Data': record['Data']}
             for field in ('data_source', 'data_type', 'data_path', 'machine'):
                 if record.get(field) is not None:
                     source[field] = record[field]
             action = {'_index': case_id, '_source': source, '_id': str(uuid.uuid4())}
-            if record_ids is not None:
-                action['_id'] = record_ids[position]
-                action['_op_type'] = 'create'
             actions.append(action)
 
         return self.bulk_to_elasticsearch(actions, case_id, chunk_size)
@@ -383,10 +380,10 @@ class ES_DB:
                     max_chunk_bytes=5 * 1024 * 1024,
                     request_timeout=self.bulk_request_timeout,
                 ):
-                    operation, result = next(iter(item.items()))
+                    result = next(iter(item.values()))
                     record_id = result['_id']
                     status = result.get('status')
-                    if ok or (operation == 'create' and status == 409):
+                    if ok:
                         succeeded.append(record_id)
                         del pending[record_id]
                     elif status not in self.bulk_retry_statuses:
@@ -425,10 +422,6 @@ class ES_DB:
             if fixable and error is None:
                 repaired, unrepaired = self.bulk_to_elasticsearch_fix_errors(indx, fixable)
                 failed.extend(unrepaired)
-                for action in repaired:
-                    original = rejected[action['_id']][0]
-                    if '_op_type' in original:
-                        action['_op_type'] = original['_op_type']
                 if repaired:
                     repaired_ids, rejected_again, pending, error = self.send_bulk_actions(repaired, chunk_size)
                     succeeded.extend(repaired_ids)

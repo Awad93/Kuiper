@@ -39,7 +39,6 @@ class ParserTaskTest(unittest.TestCase):
         self.error_handler = parser_module["task_error_handler"]
         self.manager = parser_module["Parser_Manager"]
         self.isolated_batches = parser_module["isolated_parser_batches"]
-        self.artifact_record_ids = parser_module["ArtifactRecordIDs"]
 
     def update_artifacts(self, machine_id, task_id, status, message):
         for artifact, current_status in self.artifacts.items():
@@ -162,21 +161,6 @@ class ParserTaskTest(unittest.TestCase):
             self.assertEqual(first["EventData"], "caf\u00e9, example")
             self.assertEqual(first["@timestamp"], first["TimeStamp"])
             self.assertEqual(sum(1 for _ in records), 4999)
-
-    def test_record_identity_survives_reordering_and_distinguishes_occurrences(self):
-        record = {"Data": {"a": "one", "b": "two"}}
-        other = {"Data": {"a": "different"}}
-        first_run = self.artifact_record_ids("machine", "parser", "artifact")
-        replay = self.artifact_record_ids("machine", "parser", "artifact")
-        self.addCleanup(first_run.close)
-        self.addCleanup(replay.close)
-        original = [first_run.for_record(event) for event in (record, other, record)]
-        repeated = [replay.for_record(event) for event in (other, record, record)]
-        self.assertEqual(len(set(original)), 3)
-        self.assertCountEqual(original, repeated)
-        another_artifact = self.artifact_record_ids("machine", "parser", "another-path")
-        self.addCleanup(another_artifact.close)
-        self.assertNotIn(another_artifact.for_record(record), original)
 
 
 if __name__ == "__main__":
