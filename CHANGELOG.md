@@ -7,6 +7,7 @@ This page list the Changelog for Kuiper project
 - Parsing: each file is parsed by its own Celery task, so the files of a machine are parsed in parallel by all workers instead of one by one.
 - The files status in MongoDB is updated safely when many workers update the same machine.
 - Exporting the search results is streamed from the database.
+- Rhaegal detection is faster with the same results: a record is only tested against the rules its channel and fields allow to match, and each worker keeps one Rhaegal process running (`Dracarys.py --serve`) instead of starting one and loading the rules for every batch of records.
 
 ## **[2.3.5] - 2023-11-18**
 ### **Fixes:**

@@ -33,6 +33,54 @@ import uuid
 
 import subprocess
 
+# ================================ Rhaegal process
+# Starting python3 and loading the Rhaegal rules for every batch of records is slow,
+# so each worker process keeps one Dracarys process running (python3 Dracarys.py --serve)
+# and asks it to scan the files. It stops by itself when the worker exits.
+rhaegal_process = {'pid': None , 'process': None}
+
+def rhaegal_get_process(restart=False):
+    p = rhaegal_process
+    mine = p['process'] is not None and p['pid'] == os.getpid() # not the one of the process we forked from
+    if mine and (restart or p['process'].poll() is not None):
+        try:
+            p['process'].kill()
+            p['process'].wait()
+        except Exception as e:
+            pass
+        mine = False
+
+    if not mine:
+        Dracarys_path = os.path.join(os.getcwd() , 'app/utils/Dracarys/')
+        p['process'] = subprocess.Popen(['python3', '-u', os.path.join(Dracarys_path , "Dracarys.py") , '-rp' , os.path.join(Dracarys_path , "Rhaegal/rules/") , '--serve' , '--no-log'],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            close_fds=True)
+        p['pid'] = os.getpid()
+    return p['process']
+
+# scan the kjson file and write the result to out_file, return None if succeeded, otherwise the reason of the failure
+def rhaegal_scan(records_file , out_file):
+    reason = 'Rhaegal process is not running'
+    for attempt in range(2):
+        try:
+            process = rhaegal_get_process(restart=(attempt > 0))
+            process.stdin.write(json.dumps({'input': records_file , 'output': out_file}) + "\n")
+            process.stdin.flush()
+            reply = process.stdout.readline()
+            if reply == '':
+                # the process died, start a new one and try again
+                reason = 'Rhaegal process stopped unexpectedly'
+                continue
+            reply = json.loads(reply)
+            if reply.get('ok'):
+                return None
+            return str(reply.get('error'))
+        except (IOError , OSError , ValueError) as e:
+            reason = str(e)
+    return reason
+
+
 # ================================ json beautifier
 # return json in a beautifier
 def json_beautifier(js):
@@ -362,8 +410,6 @@ class Parser_Manager:
     # =================================================
     def detection_Rhaegal(self, records):
         Dracarys_path = os.path.join(os.getcwd() , 'app/utils/Dracarys/')
-        Dracarys_py   = os.path.join(Dracarys_path , "Dracarys.py")
-        Dracarys_rule = os.path.join(Dracarys_path , "Rhaegal/rules/")
 
         records_path = os.path.join(Dracarys_path , "temp_records")
         records_file = os.path.join(records_path , str(uuid.uuid4()) + ".kjson")
@@ -381,28 +427,25 @@ class Parser_Manager:
         f.close()
         
         
-        process = subprocess.Popen(['python3', Dracarys_py , '-rp' , Dracarys_rule , '-if' , records_file , '-of' , out_file ,'--log-file' , './logs/Dracarys.log' , '--no-log'],
-                            stdout=subprocess.PIPE, 
-                            stderr=subprocess.PIPE)
-        stdout, stderr = process.communicate()
+        try:
+            # the rules are loaded once by a Rhaegal process that stays with this worker
+            error = rhaegal_scan(records_file , out_file)
+            if error is not None:
+                logger.logger(level=logger.ERROR , type="Rhaegal", message="[Worker] Failed to run Rhaegal on the records" , reason=error)
+                return None
 
-        # check if there is an error
-        if stderr != "":
-            logger.logger(level=logger.ERROR , type="Rhaegal", message="[Worker] Failed to run Rhaegal on the records" , reason=stderr)
-            return None
+            # read the records from the temp output file
+            records = []
+            with open(out_file) as of:
+                for record in of:
+                    records.append(json.loads(record))
 
-        # read the records from the temp output file
-        records = []
-        with open(out_file) as of:
-            for record in of:
-                records.append(json.loads(record))
-
-
-        # delete the temp files
-        os.remove(records_file)
-        os.remove(out_file)
-
-        return records
+            return records
+        finally:
+            # delete the temp files
+            for temp_file in [records_file , out_file]:
+                if os.path.exists(temp_file):
+                    os.remove(temp_file)
 
 
 
